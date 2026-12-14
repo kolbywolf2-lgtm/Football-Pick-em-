@@ -464,6 +464,13 @@ create policy league_admin on pickem_league for all to authenticated
 create policy admins_self_read on pickem_admins for select to authenticated
   using (user_id = auth.uid());
 
+-- Let the website (Data API) reach these tables. RLS above still decides who can do what.
+grant usage on schema public to anon, authenticated;
+grant select on pickem_league to anon, authenticated;
+grant insert, update, delete on pickem_league to authenticated;
+grant select on pickem_admins to authenticated;
+grant execute on function pickem_is_admin() to anon, authenticated;
+
 -- AFTER creating your admin user (Authentication > Users > Add user), run this with your email:
 -- insert into pickem_admins (user_id) select id from auth.users where email = 'you@example.com';
 </pre>
@@ -696,6 +703,8 @@ create policy admins_self_read on pickem_admins for select to authenticated
                 const pNorm = normalizeTeamText(pick);
                 const won = pNorm === normalizeTeamText(winnerAbbr) || pNorm === normalizeTeamText(winnerName) || pNorm === normalizeTeamText(winSide.abbr);
                 wk.outcomes[p.id][game.id] = won ? 'W' : 'L';
+              } else {
+                wk.outcomes[p.id][game.id] = 'L'; /* no pick = loss */
               }
             });
           }
@@ -1236,8 +1245,10 @@ create policy admins_self_read on pickem_admins for select to authenticated
       }
       statusBox.classList.add('hidden');
 
-      const nflUrl = 'https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard';
-      const cfbUrl = 'https://site.api.espn.com/apis/site/v2/sports/football/college-football/scoreboard';
+      const ymd = d => d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0');
+      const dateRange = ymd(new Date(Date.now() - 7 * 864e5)) + '-' + ymd(new Date(Date.now() + 10 * 864e5));
+      const nflUrl = 'https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?limit=400&dates=' + dateRange;
+      const cfbUrl = 'https://site.api.espn.com/apis/site/v2/sports/football/college-football/scoreboard?groups=80&limit=400&dates=' + dateRange;
 
       let combined = [];
       let errors = 0;
@@ -1259,6 +1270,15 @@ create policy admins_self_read on pickem_admins for select to authenticated
       } catch (e) {
         errors = 2;
       }
+
+      try {
+        const fcsRes = await fetch('https://site.api.espn.com/apis/site/v2/sports/football/college-football/scoreboard?groups=81&limit=400&dates=' + dateRange);
+        if (fcsRes.ok) {
+          const fcsData = await fcsRes.json();
+          const seen = new Set(combined.map(g => g.id));
+          combined = combined.concat(parseEspnEvents(fcsData.events, 'FCS', 'cfb').filter(g => !seen.has(g.id)));
+        }
+      } catch (e) { /* FCS feed is optional */ }
 
       if (combined.length) {
         // Sort live ('in') first, then upcoming ('pre'), then final ('post')
@@ -1896,7 +1916,15 @@ create policy admins_self_read on pickem_admins for select to authenticated
       suppressPush = true;
       let ok;
       try { ok = await _pullBase(silent); } finally { suppressPush = false; }
-      if (ok) { Object.assign(state, keep); switchTab(state.activeTab); }
+      if (ok) {
+        Object.assign(state, keep);
+        /* a refresh from the cloud can wipe grades that live scores had already filled in: re-apply them */
+        if (liveGamesCache.length) {
+          const _t = showToast; showToast = () => {};
+          try { autoGradeFromLiveScores(); } finally { showToast = _t; }
+        }
+        switchTab(state.activeTab);
+      }
       return ok;
     };
 
@@ -1961,7 +1989,7 @@ create policy admins_self_read on pickem_admins for select to authenticated
         if (error) return openAdminLogin(error.message);
         if (!(await checkAdmin(data.user.id))) {
           await sbClient.auth.signOut();
-          return openAdminLogin('That account is not a league admin.');
+          return openAdminLogin(lastAdminError ? 'Could not check admin status: ' + lastAdminError : 'That account is not a league admin.');
         }
         hideOverlay();
         await enterAdmin();
@@ -1971,9 +1999,11 @@ create policy admins_self_read on pickem_admins for select to authenticated
       ['admEmail', 'admPass'].forEach(id => $(id).addEventListener('keydown', e => { if (e.key === 'Enter') go(); }));
     }
 
+    let lastAdminError = '';
     async function checkAdmin(uid) {
-      const { data } = await sbClient.from('pickem_admins').select('user_id').eq('user_id', uid).maybeSingle();
-      return !!data;
+      const { data, error } = await sbClient.from('pickem_admins').select('user_id').eq('user_id', uid).maybeSingle();
+      lastAdminError = error ? error.message : '';
+      return !error && !!data;
     }
     async function enterAdmin() {
       await pullFromSupabase(true);
